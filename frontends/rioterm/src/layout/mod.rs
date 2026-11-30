@@ -8,6 +8,7 @@ use rio_backend::crosswords::grid::Dimensions;
 use rio_backend::event::EventListener;
 use rio_backend::sugarloaf::{layout::TextDimensions, Rect, Sugarloaf};
 use rustc_hash::FxHashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use taffy::{
     geometry, style_helpers::length, AvailableSpace, Display, NodeId, Style, TaffyError,
@@ -16,6 +17,8 @@ use taffy::{
 
 const MIN_COLS: usize = 2;
 const MIN_LINES: usize = 1;
+
+static TAB_ID_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Direction of a draggable panel border
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -106,6 +109,9 @@ impl Default for BorderConfig {
 }
 
 pub struct ContextGrid<T: EventListener> {
+    /// Stable identity of the tab, unlike its index, which shifts as
+    /// tabs open, close and move.
+    pub id: usize,
     pub width: f32,
     pub height: f32,
     pub current: NodeId,
@@ -227,6 +233,7 @@ impl<T: rio_backend::event::EventListener> ContextGrid<T> {
         };
 
         let mut grid = Self {
+            id: TAB_ID_COUNTER.fetch_add(1, Ordering::Relaxed),
             inner,
             current: panel_node,
             scaled_margin,

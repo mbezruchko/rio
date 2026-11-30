@@ -40,6 +40,11 @@ const BELL_GAP: f32 = 4.0;
 const DRAG_THRESHOLD: f32 = 4.0;
 const DRAG_ANIMATION_LENGTH: f32 = 0.15;
 const DRAG_MAX_DT: f32 = 0.05;
+/// A resizing tab's text stays hidden below this share of its slot's
+/// width and fades in by `TAB_TEXT_FADE_END`, so an opening tab's title
+/// doesn't spill over its neighbors while the tab grows.
+const TAB_TEXT_FADE_START: f32 = 0.4;
+const TAB_TEXT_FADE_END: f32 = 0.6;
 const ISLAND_MARGIN_RIGHT: f32 = 8.0;
 
 /// Color picker constants
@@ -134,15 +139,101 @@ struct TabDrag {
     started: bool,
 }
 
+/// A tab's span as drawn last frame, keyed by its stable id: where its
+/// neighbors animate from when tabs open or close.
+struct TabFrame {
+    id: usize,
+    left: f32,
+    width: f32,
+    custom_color: Option<[f32; 4]>,
+}
+
+/// The open tab a closing one stays attached to while it collapses.
+#[derive(Clone, Copy, PartialEq)]
+enum Glue {
+    /// Right edge on this tab's left edge.
+    Before(usize),
+    /// Left edge on this tab's right edge (the closed tab was last).
+    After(usize),
+}
+
+impl Glue {
+    fn id(self) -> usize {
+        match self {
+            Glue::Before(id) | Glue::After(id) => id,
+        }
+    }
+}
+
+/// A closed tab collapsing to zero width between its neighbors.
+struct ClosingTab {
+    glue: Glue,
+    width: Spring,
+    custom_color: Option<[f32; 4]>,
+}
+
+/// Opacity of the text of a tab drawn `width` wide in a `slot`-wide slot.
+#[inline]
+fn tab_text_fade(width: f32, slot: f32) -> f32 {
+    if slot <= 0.0 {
+        return 1.0;
+    }
+    ((width / slot - TAB_TEXT_FADE_START) / (TAB_TEXT_FADE_END - TAB_TEXT_FADE_START))
+        .clamp(0.0, 1.0)
+}
+
+/// Which end of an overflowing label gives way to the ellipsis.
+#[derive(Clone, Copy)]
+enum Elide {
+    /// Keep the end, like iTerm2: tab titles are mostly a cwd, and the
+    /// last path components tell tabs apart while the shared `~/…`
+    /// prefix doesn't.
+    Head,
+    /// Keep the start, for text that reads left to right.
+    Tail,
+}
+
 fn fit_title_to_width<'a>(
     sugarloaf: &mut Sugarloaf,
     title: &'a str,
     max_width: f32,
+    elide: Elide,
 ) -> Cow<'a, str> {
     let attrs = Attributes::default();
-    fit_title_with_widths(title, max_width, |c| {
-        sugarloaf.char_advance(c, attrs, TITLE_FONT_SIZE)
-    })
+    let char_width = |c| sugarloaf.char_advance(c, attrs, TITLE_FONT_SIZE);
+    match elide {
+        Elide::Head => fit_title_head_with_widths(title, max_width, char_width),
+        Elide::Tail => fit_title_with_widths(title, max_width, char_width),
+    }
+}
+
+/// Mirror of `fit_title_with_widths`: the longest suffix that still
+/// fits once an ellipsis is prepended.
+fn fit_title_head_with_widths<'a>(
+    title: &'a str,
+    max_width: f32,
+    mut char_width: impl FnMut(char) -> f32,
+) -> Cow<'a, str> {
+    let prefix_width = char_width(TITLE_ELLIPSIS);
+
+    // `keep_ix` tracks the first byte offset from which the suffix so
+    // far still has room for the prefix, walking right to left.
+    let mut accumulated: f32 = 0.0;
+    let mut keep_ix: usize = title.len();
+    for (ix, c) in title.char_indices().rev() {
+        if accumulated + prefix_width <= max_width {
+            keep_ix = ix + c.len_utf8();
+        }
+        accumulated += char_width(c);
+        if accumulated > max_width {
+            let mut out =
+                String::with_capacity(TITLE_ELLIPSIS.len_utf8() + title.len() - keep_ix);
+            out.push(TITLE_ELLIPSIS);
+            out.push_str(&title[keep_ix..]);
+            return Cow::Owned(out);
+        }
+    }
+    Cow::Borrowed(title)
 }
 
 fn fit_title_with_widths<'a>(
@@ -691,6 +782,13 @@ pub struct Island {
     /// Per-tab x-offset springs: displaced tabs sliding into their slot
     /// and the released tab settling after a drag. Keyed by tab index.
     slide_springs: FxHashMap<usize, Spring>,
+    /// Per-tab width-offset springs: tabs growing or shrinking into
+    /// their slot after another tab opened or closed. Keyed by tab index.
+    resize_springs: FxHashMap<usize, Spring>,
+    /// Closed tabs still collapsing.
+    closing_tabs: Vec<ClosingTab>,
+    /// Every tab's span as drawn last frame.
+    tab_frames: Vec<TabFrame>,
     /// Timestamp of the last spring advance, for per-frame dt.
     last_anim_frame: Instant,
     /// Cursor is over the close button — draws the hover backdrop.
@@ -735,6 +833,9 @@ impl Island {
             rename_caret_time: Instant::now(),
             drag: None,
             slide_springs: FxHashMap::default(),
+            resize_springs: FxHashMap::default(),
+            closing_tabs: Vec::new(),
+            tab_frames: Vec::new(),
             last_anim_frame: Instant::now(),
             close_hover: false,
             hover_tab: None,
@@ -818,6 +919,8 @@ impl Island {
         matches!(self.progress_state, Some(ProgressState::Indeterminate))
             || self.tab_progress_animating
             || !self.slide_springs.is_empty()
+            || !self.resize_springs.is_empty()
+            || !self.closing_tabs.is_empty()
     }
 
     /// Arm a tab drag at mouse press. The drag only `started`s once the
@@ -932,6 +1035,11 @@ impl Island {
             .drain()
             .map(|(i, v)| (Self::remap_index(i, from, to), v))
             .collect();
+        self.resize_springs = self
+            .resize_springs
+            .drain()
+            .map(|(i, v)| (Self::remap_index(i, from, to), v))
+            .collect();
         if let Some(picker) = self.color_picker_tab {
             self.color_picker_tab = Some(Self::remap_index(picker, from, to));
         }
@@ -982,6 +1090,11 @@ impl Island {
             .drain()
             .map(|(i, v)| (swap_key(i), v))
             .collect();
+        self.resize_springs = self
+            .resize_springs
+            .drain()
+            .map(|(i, v)| (swap_key(i), v))
+            .collect();
         if let Some(picker) = self.color_picker_tab {
             self.color_picker_tab = Some(swap_key(picker));
         }
@@ -993,6 +1106,133 @@ impl Island {
             let spring = self.slide_springs.entry(b).or_insert_with(Spring::new);
             spring.position -= delta;
         }
+    }
+
+    /// Drawn left edge and width of tab `index`: its slot plus any
+    /// slide and resize offsets.
+    fn tab_span(&self, layout: &TabStripLayout, index: usize) -> (f32, f32) {
+        let left = layout.left_margin
+            + index as f32 * layout.tab_width
+            + self.slide_springs.get(&index).map_or(0.0, |s| s.position);
+        let width = layout.tab_width
+            + self.resize_springs.get(&index).map_or(0.0, |s| s.position);
+        (left, width.max(0.0))
+    }
+
+    /// Drawn left edge and width of a closing tab.
+    fn closing_span(
+        &self,
+        tab: &ClosingTab,
+        ids: &[usize],
+        layout: &TabStripLayout,
+    ) -> Option<(f32, f32)> {
+        let width = tab.width.position.max(0.0);
+        let index = ids.iter().position(|&id| id == tab.glue.id())?;
+        let (left, glued_width) = self.tab_span(layout, index);
+        Some(match tab.glue {
+            Glue::Before(_) => (left - width, width),
+            Glue::After(_) => (left + glued_width, width),
+        })
+    }
+
+    fn reset_tab_animations(&mut self) {
+        self.slide_springs.clear();
+        self.resize_springs.clear();
+        self.closing_tabs.clear();
+    }
+
+    /// Animate from last frame's tabs to `ids` when tabs opened or
+    /// closed: an opened tab grows out of its left neighbor's right
+    /// edge, a closed one collapses in place, and the rest slide and
+    /// resize into their new slots. Reorders keep the same ids and
+    /// animate through `remap_tab_move`/`remap_tab_swap` instead.
+    fn sync_tabs(&mut self, ids: &[usize], layout: &TabStripLayout) {
+        let unchanged = self.tab_frames.len() == ids.len()
+            && self.tab_frames.iter().all(|f| ids.contains(&f.id));
+        if self.tab_frames.is_empty() || unchanged || ids.len() < 2 {
+            return;
+        }
+
+        let frames = std::mem::take(&mut self.tab_frames);
+        let slide = std::mem::take(&mut self.slide_springs);
+        let resize = std::mem::take(&mut self.resize_springs);
+        let velocity = |springs: &FxHashMap<usize, Spring>, index: Option<usize>| {
+            index
+                .and_then(|i| springs.get(&i))
+                .map_or(0.0, |s| s.velocity)
+        };
+
+        // Each tab starts from its old span; an opened one from a zero
+        // width span at the edge where the previous tab started.
+        let mut edge = layout.left_margin;
+        for (index, &id) in ids.iter().enumerate() {
+            let old = frames.iter().position(|f| f.id == id);
+            let (left, width) =
+                old.map_or((edge, 0.0), |i| (frames[i].left, frames[i].width));
+            edge = left + width;
+
+            let slot = layout.left_margin + index as f32 * layout.tab_width;
+            let offset = left - slot;
+            if offset.abs() > 0.01 {
+                self.slide_springs.insert(
+                    index,
+                    Spring {
+                        position: offset,
+                        velocity: velocity(&slide, old),
+                    },
+                );
+            }
+            let offset = width - layout.tab_width;
+            if offset.abs() > 0.01 {
+                self.resize_springs.insert(
+                    index,
+                    Spring {
+                        position: offset,
+                        velocity: velocity(&resize, old),
+                    },
+                );
+            }
+        }
+
+        for (old, frame) in frames.iter().enumerate() {
+            if ids.contains(&frame.id) {
+                continue;
+            }
+            let glue = frames[old + 1..]
+                .iter()
+                .find(|f| ids.contains(&f.id))
+                .map(|f| Glue::Before(f.id))
+                .or_else(|| {
+                    frames[..old]
+                        .iter()
+                        .rev()
+                        .find(|f| ids.contains(&f.id))
+                        .map(|f| Glue::After(f.id))
+                });
+            let Some(glue) = glue else {
+                continue;
+            };
+            let mut width = Spring {
+                position: frame.width,
+                velocity: velocity(&resize, Some(old)),
+            };
+            // Closing tabs sharing a spot collapse as one: those glued
+            // to this tab, or to the same edge as it.
+            self.closing_tabs.retain(|tab| {
+                let merge = tab.glue.id() == frame.id || tab.glue == glue;
+                if merge {
+                    width.position += tab.width.position;
+                    width.velocity += tab.width.velocity;
+                }
+                !merge
+            });
+            self.closing_tabs.push(ClosingTab {
+                glue,
+                width,
+                custom_color: frame.custom_color,
+            });
+        }
+        self.closing_tabs.retain(|tab| ids.contains(&tab.glue.id()));
     }
 
     /// Check if the progress bar should be auto-dismissed due to timeout.
@@ -1146,7 +1386,8 @@ impl Island {
             // `needs_redraw` doesn't keep frames alive for invisible
             // tabs.
             self.drag = None;
-            self.slide_springs.clear();
+            self.reset_tab_animations();
+            self.tab_frames.clear();
             self.render_progress_bar(sugarloaf, window_width, scale_factor, 0.0);
             return;
         }
@@ -1157,7 +1398,7 @@ impl Island {
         // float an island where the title belongs.
         if num_tabs == 1 {
             self.drag = None;
-            self.slide_springs.clear();
+            self.reset_tab_animations();
         }
 
         // A reorder that didn't come from this drag (tab closed via
@@ -1172,8 +1413,8 @@ impl Island {
             self.drag = None;
         }
 
-        // Advance the slide springs (drag-reorder animation) by this
-        // frame's dt; settled springs drop out of the map.
+        // Advance the slide and resize springs (reorder, open and close
+        // animations) by this frame's dt; settled springs drop out.
         let now = Instant::now();
         let dt = now
             .duration_since(self.last_anim_frame)
@@ -1182,17 +1423,21 @@ impl Island {
         self.last_anim_frame = now;
         self.slide_springs
             .retain(|_, s| s.update(dt, DRAG_ANIMATION_LENGTH));
+        self.resize_springs
+            .retain(|_, s| s.update(dt, DRAG_ANIMATION_LENGTH));
+        self.closing_tabs
+            .retain_mut(|tab| tab.width.update(dt, DRAG_ANIMATION_LENGTH));
 
         let layout = self.layout(window_width, scale_factor, num_tabs);
+        let tab_ids: Vec<usize> =
+            (0..num_tabs).map(|i| context_manager.tab_id(i)).collect();
+        self.sync_tabs(&tab_ids, &layout);
         let TabStripLayout {
             left_margin,
             tab_width,
             flat,
             ..
         } = layout;
-
-        // Starting from left edge (with margin on macOS for traffic lights)
-        let mut x_position = left_margin;
 
         // Active drag: the dragged tab is skipped in the slot loop and
         // drawn floating (after the loop, on a higher layer) instead.
@@ -1260,26 +1505,19 @@ impl Island {
         for tab_index in 0..num_tabs {
             // The dragged tab floats — drawn after the loop instead.
             if Some(tab_index) == drag_index {
-                x_position += tab_width;
                 continue;
             }
 
             let is_active = tab_index == current_tab_index;
 
-            // Slot position plus any slide-spring offset (tab still
-            // animating into its slot after a reorder).
-            let tab_x = x_position
-                + self
-                    .slide_springs
-                    .get(&tab_index)
-                    .map_or(0.0, |s| s.position);
+            // Slot plus any offsets of a tab still animating into it.
+            let (tab_x, tab_w) = self.tab_span(&layout, tab_index);
 
-            // Get title for this tab, then truncate with a trailing
+            // Get title for this tab, then truncate with a leading
             // ellipsis so overflowing titles can't bleed into the next
             // tab or past the left edge (issue #1508).
             let raw_title = self.get_title_for_tab(context_manager, tab_index);
             if raw_title.is_empty() {
-                x_position += tab_width;
                 continue;
             }
             // A lone tab has nothing to be distinguished from, so it gets no
@@ -1322,6 +1560,17 @@ impl Island {
             } else {
                 self.inactive_text_color
             };
+            let text_fade = if single {
+                1.0
+            } else {
+                tab_text_fade(tab_w, tab_width)
+            };
+            let text_color = [
+                text_color[0],
+                text_color[1],
+                text_color[2],
+                text_color[3] * text_fade,
+            ];
 
             let title_opts = DrawOpts {
                 font_size: TITLE_FONT_SIZE,
@@ -1355,10 +1604,11 @@ impl Island {
             let max_text_width = if single {
                 single_title_budget(window_width, scale_factor, left_margin) - bell_width
             } else {
-                tab_width - (title_padding + dot_reserve) * 2.0 - bell_width
+                tab_w - (title_padding + dot_reserve) * 2.0 - bell_width
             }
             .max(0.0);
-            let title = fit_title_to_width(sugarloaf, &raw_title, max_text_width);
+            let title =
+                fit_title_to_width(sugarloaf, &raw_title, max_text_width, Elide::Head);
 
             // UI text always paints in a final pass above every rect,
             // so the floating tab's opaque background can't occlude
@@ -1366,11 +1616,11 @@ impl Island {
             // floating tab intrudes past the slot's text padding (the
             // widest a centered title can reach).
             let hidden_by_drag = floating_left.is_some_and(|fl| {
-                let overlap = (tab_x + tab_width).min(fl + tab_width) - tab_x.max(fl);
+                let overlap = (tab_x + tab_w).min(fl + tab_width) - tab_x.max(fl);
                 overlap > TAB_PADDING_X
             });
 
-            if !hidden_by_drag {
+            if !hidden_by_drag && text_fade > 0.0 {
                 // Measure → centre → draw. Immediate mode, no cached
                 // text_id bookkeeping. The bell mark and the title are
                 // centred as one group.
@@ -1379,7 +1629,7 @@ impl Island {
                 let text_x = if single {
                     single_title_x(window_width, scale_factor, text_width, left_margin)
                 } else {
-                    tab_x + (tab_width - text_width) / 2.0
+                    tab_x + (tab_w - text_width) / 2.0
                 };
                 // A subtitle lifts the title so the pair stays centred.
                 let text_y = if subtitle.is_some() {
@@ -1419,18 +1669,28 @@ impl Island {
                         .as_ref()
                         .and_then(|s| s.status_color)
                         .map(rgb_color)
-                        .unwrap_or([text_color[0], text_color[1], text_color[2], 0.7]);
+                        .map(|c| [c[0], c[1], c[2], c[3] * text_fade])
+                        .unwrap_or([
+                            text_color[0],
+                            text_color[1],
+                            text_color[2],
+                            0.7 * text_fade,
+                        ]);
                     let opts = DrawOpts {
                         font_size: FLAT_SUBTITLE_FONT_SIZE,
                         color: color_u8(color),
                         ..DrawOpts::default()
                     };
-                    let subtitle =
-                        fit_title_to_width(sugarloaf, subtitle, max_text_width);
+                    let subtitle = fit_title_to_width(
+                        sugarloaf,
+                        subtitle,
+                        max_text_width,
+                        Elide::Tail,
+                    );
                     let ui = sugarloaf.text_mut();
                     let width = ui.measure(&subtitle, &opts);
                     ui.draw(
-                        tab_x + (tab_width - width) / 2.0,
+                        tab_x + (tab_w - width) / 2.0,
                         text_y + TITLE_FONT_SIZE + 2.0,
                         &subtitle,
                         &opts,
@@ -1440,7 +1700,6 @@ impl Island {
 
             // Nothing is drawn behind a lone title.
             if single {
-                x_position += tab_width;
                 continue;
             }
 
@@ -1453,7 +1712,7 @@ impl Island {
                         None,
                         tab_x,
                         0.0,
-                        tab_width,
+                        tab_w,
                         ISLAND_HEIGHT,
                         flat_fills.inactive,
                         0.0,
@@ -1461,23 +1720,14 @@ impl Island {
                     );
                 }
                 if let Some(fill) = flat_custom_fill {
-                    sugarloaf.rect(
-                        None,
-                        tab_x,
-                        0.0,
-                        tab_width,
-                        ISLAND_HEIGHT,
-                        fill,
-                        0.0,
-                        0,
-                    );
+                    sugarloaf.rect(None, tab_x, 0.0, tab_w, ISLAND_HEIGHT, fill, 0.0, 0);
                 }
                 if is_active {
                     sugarloaf.rect(
                         None,
                         tab_x,
                         ISLAND_HEIGHT - FLAT_ACTIVE_INDICATOR_HEIGHT,
-                        tab_width,
+                        tab_w,
                         FLAT_ACTIVE_INDICATOR_HEIGHT,
                         flat_fills.indicator,
                         0.0,
@@ -1502,13 +1752,13 @@ impl Island {
                         sugarloaf,
                         report,
                         tab_x,
-                        tab_width,
+                        tab_w,
                         0.0,
                         self.progress_epoch.elapsed().as_secs_f32(),
                     );
                 }
-                let mut hint_left = tab_x + tab_width - FLAT_HINT_MARGIN_RIGHT;
-                if cfg!(target_os = "macos") && !hidden_by_drag {
+                let mut hint_left = tab_x + tab_w - FLAT_HINT_MARGIN_RIGHT;
+                if cfg!(target_os = "macos") && !hidden_by_drag && text_fade > 0.0 {
                     if let Some(digit) = shortcut_digit(tab_index, num_tabs) {
                         hint_left = draw_shortcut(
                             sugarloaf,
@@ -1520,15 +1770,19 @@ impl Island {
                         ) - FLAT_STATUS_DOT_GAP;
                     }
                 }
-                if let Some(indicator) = session_status.as_ref().and_then(|s| s.indicator)
+                if let Some(indicator) = session_status
+                    .as_ref()
+                    .and_then(|s| s.indicator)
+                    .filter(|_| text_fade > 0.0)
                 {
+                    let color = rgb_color(indicator);
                     sugarloaf.rounded_rect(
                         None,
                         hint_left - FLAT_STATUS_DOT_SIZE,
                         (ISLAND_HEIGHT - FLAT_STATUS_DOT_SIZE) / 2.0,
                         FLAT_STATUS_DOT_SIZE,
                         FLAT_STATUS_DOT_SIZE,
-                        rgb_color(indicator),
+                        [color[0], color[1], color[2], color[3] * text_fade],
                         0.0,
                         FLAT_STATUS_DOT_SIZE / 2.0,
                         1,
@@ -1536,7 +1790,7 @@ impl Island {
                 }
                 // Like iTerm2, the close button only shows on the hovered tab.
                 if self.hover_tab == Some(tab_index) && !hidden_by_drag {
-                    if let Some(cx) = close_button_center(tab_x, tab_width, true) {
+                    if let Some(cx) = close_button_center(tab_x, tab_w, true) {
                         draw_close_button_with_hover(
                             sugarloaf,
                             cx,
@@ -1546,7 +1800,6 @@ impl Island {
                         );
                     }
                 }
-                x_position += tab_width;
                 continue;
             }
 
@@ -1556,7 +1809,7 @@ impl Island {
             // toward the strip — a white "active" overlay would
             // bleach custom colors to pastel on light themes, so the
             // hierarchy is carried by the mute instead.
-            let (ix, iy, iw, ih, radius) = island_rect(tab_x, tab_width);
+            let (ix, iy, iw, ih, radius) = island_rect(tab_x, tab_w);
             let fill = match context_manager.custom_color(tab_index) {
                 Some(mut custom) => {
                     if !is_active {
@@ -1596,9 +1849,73 @@ impl Island {
                     );
                 }
             }
+        }
 
-            // Move to next tab position
-            x_position += tab_width;
+        // Closed tabs collapsing between their neighbors, drawn as an
+        // inactive tab without its text.
+        if num_tabs > 1 {
+            for tab in &self.closing_tabs {
+                let Some((left, width)) = self.closing_span(tab, &tab_ids, &layout)
+                else {
+                    continue;
+                };
+                let custom = tab.custom_color.map(|mut custom| {
+                    custom[3] *= INACTIVE_CUSTOM_MUTE;
+                    custom
+                });
+                if flat {
+                    sugarloaf.rect(
+                        None,
+                        left,
+                        0.0,
+                        width,
+                        ISLAND_HEIGHT,
+                        flat_fills.inactive,
+                        0.0,
+                        0,
+                    );
+                    if let Some(fill) = custom {
+                        sugarloaf.rect(
+                            None,
+                            left,
+                            0.0,
+                            width,
+                            ISLAND_HEIGHT,
+                            fill,
+                            0.0,
+                            0,
+                        );
+                    }
+                    if left > left_margin {
+                        sugarloaf.line(
+                            left,
+                            0.0,
+                            left,
+                            ISLAND_HEIGHT,
+                            FLAT_SEPARATOR_WIDTH,
+                            0.0,
+                            flat_fills.separator,
+                            1,
+                        );
+                    }
+                } else {
+                    let (ix, iy, iw, ih, radius) = island_rect(left, width);
+                    if iw > 0.0 {
+                        draw_island(
+                            sugarloaf,
+                            ix,
+                            iy,
+                            iw,
+                            ih,
+                            radius,
+                            custom.unwrap_or(fills.inactive),
+                            fills.outline,
+                            Some(bg_color),
+                            0,
+                        );
+                    }
+                }
+            }
         }
 
         // Draw the floating (dragged) tab above the slot tabs.
@@ -1655,7 +1972,12 @@ impl Island {
             let raw_title = self.get_title_for_tab(context_manager, drag_idx);
             if !raw_title.is_empty() {
                 let max_text_width = (tab_width - title_padding * 2.0).max(0.0);
-                let title = fit_title_to_width(sugarloaf, &raw_title, max_text_width);
+                let title = fit_title_to_width(
+                    sugarloaf,
+                    &raw_title,
+                    max_text_width,
+                    Elide::Head,
+                );
                 let title_opts = DrawOpts {
                     font_size: TITLE_FONT_SIZE,
                     color: color_u8(self.active_text_color),
@@ -1668,6 +1990,23 @@ impl Island {
                 ui.draw(text_x, text_y, &title, &title_opts);
             }
         }
+
+        let mut frames = std::mem::take(&mut self.tab_frames);
+        frames.clear();
+        frames.extend(tab_ids.iter().enumerate().map(|(index, &id)| {
+            let (left, width) = match floating_left.filter(|_| drag_index == Some(index))
+            {
+                Some(left) => (left, tab_width),
+                None => self.tab_span(&layout, index),
+            };
+            TabFrame {
+                id,
+                left,
+                width,
+                custom_color: context_manager.custom_color(index),
+            }
+        }));
+        self.tab_frames = frames;
 
         // Render color picker if open
         if let Some(picker_tab) = self.color_picker_tab {
@@ -2451,6 +2790,48 @@ mod tests {
     }
 
     #[test]
+    fn title_head_fits_is_borrowed_unchanged() {
+        let out = fit_title_head_with_widths("abcd", 4.0, fixed_unit_width);
+        assert!(matches!(out, Cow::Borrowed("abcd")), "got {out:?}");
+        assert_eq!(fit_title_head_with_widths("", 10.0, fixed_unit_width), "");
+    }
+
+    #[test]
+    fn title_head_overflow_keeps_the_end() {
+        // "~/a/Pastemind" budgeted at 10 → "…" + the last 9 chars.
+        let out = fit_title_head_with_widths("~/a/Pastemind", 10.0, fixed_unit_width);
+        assert_eq!(out, "…Pastemind");
+        assert!(rendered_width(&out, fixed_unit_width) <= 10.0);
+    }
+
+    #[test]
+    fn title_head_respects_budget_with_wide_chars() {
+        // 'W' = 2.0, others = 1.0. "WxWxW" at budget 4 → "…xW" (1+1+2).
+        let widths = |c: char| if c == 'W' { 2.0 } else { 1.0 };
+        let out = fit_title_head_with_widths("WxWxW", 4.0, widths);
+        assert_eq!(out, "…xW");
+        assert!(rendered_width(&out, widths) <= 4.0);
+    }
+
+    #[test]
+    fn title_head_truncation_preserves_utf8_boundaries() {
+        let w = |_c: char| 2.0;
+        assert_eq!(fit_title_head_with_widths("🎟🎟🎟", 4.0, w), "…🎟");
+    }
+
+    #[test]
+    fn title_head_budget_smaller_than_ellipsis_returns_ellipsis() {
+        assert_eq!(
+            fit_title_head_with_widths("abc", 0.5, fixed_unit_width),
+            "…"
+        );
+        assert_eq!(
+            fit_title_head_with_widths("abc", 0.0, fixed_unit_width),
+            "…"
+        );
+    }
+
+    #[test]
     fn tab_strip_layout_geometry() {
         // 1000 physical px @ 2x scale → 500 logical px window. Slots
         // stay below the cap here, so the math matches the old
@@ -2748,6 +3129,143 @@ mod tests {
         assert!(!island.is_dragging());
         let spring = island.slide_springs.get(&2).unwrap();
         assert_eq!(spring.position, 50.0);
+    }
+
+    fn strip(num_tabs: usize, tab_width: f32) -> TabStripLayout {
+        TabStripLayout {
+            left_margin: 0.0,
+            tab_width,
+            tabs_width: tab_width * num_tabs as f32,
+            flat: true,
+        }
+    }
+
+    /// An island that drew `ids` in `tab_width` slots last frame.
+    fn island_with_frames(ids: &[usize], tab_width: f32) -> Island {
+        let mut island = test_island();
+        island.tab_frames = ids
+            .iter()
+            .enumerate()
+            .map(|(index, &id)| TabFrame {
+                id,
+                left: index as f32 * tab_width,
+                width: tab_width,
+                custom_color: None,
+            })
+            .collect();
+        island
+    }
+
+    #[test]
+    fn opened_tab_grows_from_previous_right_edge() {
+        let mut island = island_with_frames(&[1, 2, 3], 100.0);
+        let layout = strip(4, 75.0);
+        island.sync_tabs(&[1, 2, 3, 4], &layout);
+
+        // Open tabs start where they were drawn.
+        assert_eq!(island.tab_span(&layout, 0), (0.0, 100.0));
+        assert_eq!(island.tab_span(&layout, 1), (100.0, 100.0));
+        assert_eq!(island.tab_span(&layout, 2), (200.0, 100.0));
+        // The new one starts empty at the old strip's right edge.
+        assert_eq!(island.tab_span(&layout, 3), (300.0, 0.0));
+        assert!(island.closing_tabs.is_empty());
+    }
+
+    #[test]
+    fn closed_tab_collapses_in_place() {
+        let mut island = island_with_frames(&[1, 2, 3], 100.0);
+        let layout = strip(2, 150.0);
+        island.sync_tabs(&[1, 3], &layout);
+
+        assert_eq!(island.tab_span(&layout, 0), (0.0, 100.0));
+        assert_eq!(island.tab_span(&layout, 1), (200.0, 100.0));
+        assert_eq!(island.closing_tabs.len(), 1);
+        let closing = &island.closing_tabs[0];
+        assert!(closing.glue == Glue::Before(3));
+        assert_eq!(
+            island.closing_span(closing, &[1, 3], &layout),
+            Some((100.0, 100.0))
+        );
+    }
+
+    #[test]
+    fn closed_last_tab_stays_after_its_left_neighbor() {
+        let mut island = island_with_frames(&[1, 2, 3], 100.0);
+        let layout = strip(2, 150.0);
+        island.sync_tabs(&[1, 2], &layout);
+
+        let closing = &island.closing_tabs[0];
+        assert!(closing.glue == Glue::After(2));
+        assert_eq!(
+            island.closing_span(closing, &[1, 2], &layout),
+            Some((200.0, 100.0))
+        );
+    }
+
+    #[test]
+    fn adjacent_closed_tabs_collapse_as_one() {
+        let mut island = island_with_frames(&[1, 2, 3, 4], 100.0);
+        let layout = strip(2, 200.0);
+        island.sync_tabs(&[1, 4], &layout);
+
+        assert_eq!(island.closing_tabs.len(), 1);
+        assert_eq!(
+            island.closing_span(&island.closing_tabs[0], &[1, 4], &layout),
+            Some((100.0, 200.0))
+        );
+    }
+
+    #[test]
+    fn closing_a_tab_absorbs_the_collapse_glued_to_it() {
+        let mut island = island_with_frames(&[1, 2, 3], 100.0);
+        island.sync_tabs(&[1, 2], &strip(2, 150.0));
+        // Tab 2 closes too before tab 3 finished collapsing after it.
+        island.tab_frames = vec![
+            TabFrame {
+                id: 1,
+                left: 0.0,
+                width: 120.0,
+                custom_color: None,
+            },
+            TabFrame {
+                id: 2,
+                left: 120.0,
+                width: 120.0,
+                custom_color: None,
+            },
+        ];
+        island.closing_tabs[0].width.position = 60.0;
+        island.sync_tabs(&[1, 5], &strip(2, 150.0));
+
+        assert_eq!(island.closing_tabs.len(), 1);
+        let closing = &island.closing_tabs[0];
+        assert!(closing.glue == Glue::After(1));
+        assert_eq!(closing.width.position, 180.0);
+    }
+
+    #[test]
+    fn reorder_and_first_frame_do_not_animate() {
+        let mut island = test_island();
+        island.sync_tabs(&[1, 2], &strip(2, 100.0));
+        assert!(island.resize_springs.is_empty());
+
+        let mut island = island_with_frames(&[1, 2, 3], 100.0);
+        island.sync_tabs(&[2, 1, 3], &strip(3, 100.0));
+        assert!(island.slide_springs.is_empty());
+        assert!(island.resize_springs.is_empty());
+        assert!(island.closing_tabs.is_empty());
+        assert_eq!(island.tab_frames.len(), 3, "frames kept until redrawn");
+    }
+
+    #[test]
+    fn opening_tab_text_fades_in_past_the_threshold() {
+        assert_eq!(tab_text_fade(0.0, 100.0), 0.0);
+        assert_eq!(tab_text_fade(40.0, 100.0), 0.0);
+        assert!((tab_text_fade(50.0, 100.0) - 0.5).abs() < 1e-5);
+        assert_eq!(tab_text_fade(60.0, 100.0), 1.0);
+        // Tabs widening after a close stay fully visible.
+        assert_eq!(tab_text_fade(100.0, 150.0), 1.0);
+        assert_eq!(tab_text_fade(10.0, 0.0), 1.0);
     }
 
     #[test]
