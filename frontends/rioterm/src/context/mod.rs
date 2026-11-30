@@ -834,6 +834,11 @@ impl<T: EventListener + Clone + std::marker::Send + 'static> ContextManager<T> {
         self.contexts.len()
     }
 
+    #[inline]
+    pub fn tab_id(&self, index: usize) -> usize {
+        self.contexts[index].id
+    }
+
     #[cfg(test)]
     pub fn title(&self, index: usize) -> Option<&ContextTitle> {
         self.contexts.get(index).map(|grid| &grid.current().title)
