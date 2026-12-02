@@ -38,6 +38,10 @@ const BUTTONS_AREA_WIDTH: f32 = BUTTON_SIZE * 3.0 + BUTTON_GAP * 2.0;
 const CARET_WIDTH: f32 = 1.5;
 const CARET_BLINK_MS: u128 = 500;
 
+// Close button: an × drawn as two strokes (no font has to carry the glyph).
+const CLOSE_GLYPH_HALF: f32 = 4.0;
+const CLOSE_STROKE_WIDTH: f32 = 1.4;
+
 // Colors
 const BG_COLOR: [f32; 4] = [0.12, 0.12, 0.12, 0.98];
 const INPUT_BG_COLOR: [f32; 4] = [0.16, 0.16, 0.16, 1.0];
@@ -60,7 +64,8 @@ pub enum SearchOverlayAction {
 }
 
 pub struct SearchOverlay {
-    active_search: Option<String>,
+    /// The search text and the caret in it (a char index).
+    active_search: Option<(String, usize)>,
     caret_blink_start: Instant,
     hovered_button: Option<SearchOverlayAction>,
 }
@@ -75,6 +80,45 @@ impl Default for SearchOverlay {
     }
 }
 
+/// The chars of `chars` to show in `max_width`, as `start..end`: all of
+/// them when they fit, else the tail, or a window starting at the caret
+/// when the caret is left of the tail, so the caret is always in view.
+fn visible_range(
+    chars: &[char],
+    caret: usize,
+    max_width: f32,
+    measure: &mut impl FnMut(&[char]) -> f32,
+) -> (usize, usize) {
+    let len = chars.len();
+    if measure(chars) <= max_width {
+        return (0, len);
+    }
+    // Smallest start whose tail fits.
+    let (mut lo, mut hi) = (0, len);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if measure(&chars[mid..]) > max_width {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if caret >= lo {
+        return (lo, len);
+    }
+    // Largest end, from the caret, that fits.
+    let (mut lo, mut hi) = (caret, len);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if measure(&chars[caret..mid]) > max_width {
+            hi = mid - 1;
+        } else {
+            lo = mid;
+        }
+    }
+    (caret, lo)
+}
+
 impl SearchOverlay {
     #[inline]
     pub fn is_active(&self) -> bool {
@@ -82,12 +126,13 @@ impl SearchOverlay {
     }
 
     #[inline]
-    pub fn set_active_search(&mut self, active_search: Option<String>) {
-        let was_active = self.active_search.is_some();
-        self.active_search = active_search;
-        if !was_active && self.active_search.is_some() {
+    pub fn set_active_search(&mut self, active_search: Option<(String, usize)>) {
+        // A new search, an edit or a caret move shows the caret solid,
+        // then it blinks again (as macOS text fields do).
+        if active_search.is_some() && active_search != self.active_search {
             self.caret_blink_start = Instant::now();
         }
+        self.active_search = active_search;
     }
 
     /// Returns (overlay_x, overlay_y, overlay_width, overlay_height) in logical coords.
@@ -243,7 +288,7 @@ impl SearchOverlay {
         );
 
         // Input text
-        let active_search = self.active_search.clone().unwrap_or_default();
+        let (active_search, caret) = self.active_search.clone().unwrap_or_default();
         let text_x = input_x + 6.0;
         let text_y = input_y + (input_height - INPUT_FONT_SIZE) / 2.0;
         let max_text_width = input_width - 12.0;
@@ -260,48 +305,31 @@ impl SearchOverlay {
             ..DrawOpts::default()
         };
 
-        // Determine visible text: trim from the front if it overflows.
-        let display_text: String = if active_search.is_empty() {
-            "Search...".to_string()
+        // Visible text: the window of it that keeps the caret in view,
+        // and the caret's offset from that window's left edge.
+        let (display_text, caret_offset) = if active_search.is_empty() {
+            ("Search...".to_string(), 0.0)
         } else {
             let chars: Vec<char> = active_search.chars().collect();
+            let caret = caret.min(chars.len());
             let ui = sugarloaf.text_mut();
-            let mut start = 0;
-            let full_width = ui.measure(&active_search, &input_opts);
-            if full_width > max_text_width {
-                // Binary search for the right start index.
-                let mut lo = 0;
-                let mut hi = chars.len();
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    let substr: String = chars[mid..].iter().collect();
-                    let w = ui.measure(&substr, &input_opts);
-                    if w > max_text_width {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                start = lo;
-            }
-            chars[start..].iter().collect()
+            let mut measure =
+                |s: &[char]| ui.measure(&s.iter().collect::<String>(), &input_opts);
+            let (start, end) = visible_range(&chars, caret, max_text_width, &mut measure);
+            let caret_offset = measure(&chars[start..caret]);
+            (chars[start..end].iter().collect(), caret_offset)
         };
 
-        let rendered_width =
-            sugarloaf
-                .text_mut()
-                .draw(text_x, text_y, &display_text, &input_opts);
+        sugarloaf
+            .text_mut()
+            .draw(text_x, text_y, &display_text, &input_opts);
 
         // Caret
         let elapsed_ms = self.caret_blink_start.elapsed().as_millis();
         let caret_visible = (elapsed_ms / CARET_BLINK_MS).is_multiple_of(2);
 
         if caret_visible {
-            let caret_x = if active_search.is_empty() {
-                text_x
-            } else {
-                text_x + rendered_width
-            };
+            let caret_x = text_x + caret_offset;
             let caret_y = input_y + (input_height - INPUT_FONT_SIZE) / 2.0 + 1.0;
 
             sugarloaf.rect(
@@ -316,9 +344,9 @@ impl SearchOverlay {
             );
         }
 
-        // Buttons: prev (↑), next (↓), close (✕)
+        // Buttons: prev (↑), next (↓), close (×, drawn below)
         let button_rects = self.button_rects(ox, oy, ow, oh);
-        let labels = ["\u{2191}", "\u{2193}", "\u{2022}"];
+        let labels = ["\u{2191}", "\u{2193}"];
         let actions = [
             SearchOverlayAction::Previous,
             SearchOverlayAction::Next,
@@ -348,14 +376,65 @@ impl SearchOverlay {
                 );
             }
 
+            if actions[i] == SearchOverlayAction::Close {
+                let color = if is_hovered {
+                    TEXT_COLOR
+                } else {
+                    BUTTON_TEXT_COLOR
+                };
+                let (cx, cy, r) = (bx + bw / 2.0, by + bh / 2.0, CLOSE_GLYPH_HALF);
+                for (y1, y2) in [(cy - r, cy + r), (cy + r, cy - r)] {
+                    sugarloaf.line(
+                        cx - r,
+                        y1,
+                        cx + r,
+                        y2,
+                        CLOSE_STROKE_WIDTH,
+                        DEPTH_ELEMENT,
+                        color,
+                        ORDER,
+                    );
+                }
+                continue;
+            }
+
             // Measure first so we can centre horizontally — the
-            // labels are single glyphs of varying width (arrows vs
-            // bullet).
+            // arrows are single glyphs of varying width.
             let ui = sugarloaf.text_mut();
             let label_w = ui.measure(labels[i], &btn_opts);
             let label_x = bx + (bw - label_w) / 2.0;
             let label_y = by + (bh - BUTTON_FONT_SIZE) / 2.0;
             ui.draw(label_x, label_y, labels[i], &btn_opts);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_range;
+
+    // Every char 10 wide.
+    fn measure(s: &[char]) -> f32 {
+        s.len() as f32 * 10.0
+    }
+
+    #[test]
+    fn shows_everything_that_fits() {
+        let chars: Vec<char> = "abc".chars().collect();
+        assert_eq!(visible_range(&chars, 1, 50.0, &mut measure), (0, 3));
+    }
+
+    #[test]
+    fn shows_the_tail_while_the_caret_is_in_it() {
+        let chars: Vec<char> = "abcdefghij".chars().collect();
+        assert_eq!(visible_range(&chars, 10, 40.0, &mut measure), (6, 10));
+        assert_eq!(visible_range(&chars, 7, 40.0, &mut measure), (6, 10));
+    }
+
+    #[test]
+    fn scrolls_to_a_caret_left_of_the_tail() {
+        let chars: Vec<char> = "abcdefghij".chars().collect();
+        assert_eq!(visible_range(&chars, 0, 40.0, &mut measure), (0, 4));
+        assert_eq!(visible_range(&chars, 3, 40.0, &mut measure), (3, 7));
     }
 }

@@ -296,7 +296,8 @@ impl Renderer {
     }
 
     #[inline]
-    pub fn set_active_search(&mut self, active_search: Option<String>) {
+    /// The search field's text and caret (a char index), or `None` to hide it.
+    pub fn set_active_search(&mut self, active_search: Option<(String, usize)>) {
         self.search.set_active_search(active_search);
     }
 

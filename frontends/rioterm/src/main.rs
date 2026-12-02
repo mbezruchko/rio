@@ -24,6 +24,7 @@ mod router;
 mod scheduler;
 mod screen;
 mod shell_integration;
+mod text_edit;
 mod watcher;
 
 use clap::Parser;

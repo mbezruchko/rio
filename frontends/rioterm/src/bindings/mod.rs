@@ -50,8 +50,24 @@ pub enum SearchAction {
     SearchCancel,
     /// Reset the search regex.
     SearchClear,
-    /// Delete the last word in the search regex.
+    /// Delete the word before the caret in the search regex.
     SearchDeleteWord,
+    /// Delete from the caret to the start of the search regex.
+    SearchDeleteToStart,
+    /// Delete the char after the caret in the search regex.
+    SearchDeleteForward,
+    /// Move the search caret one char left.
+    SearchMoveLeft,
+    /// Move the search caret one char right.
+    SearchMoveRight,
+    /// Move the search caret to the start of the previous word.
+    SearchMoveWordLeft,
+    /// Move the search caret to the end of the next word.
+    SearchMoveWordRight,
+    /// Move the search caret to the start of the regex.
+    SearchMoveToStart,
+    /// Move the search caret to the end of the regex.
+    SearchMoveToEnd,
     /// Go to the previous regex in the search history.
     SearchHistoryPrevious,
     /// Go to the next regex in the search history.
@@ -227,6 +243,22 @@ impl From<String> for Action {
                 Some(Action::Search(SearchAction::SearchFocusPrevious))
             }
             "searchdeleteword" => Some(Action::Search(SearchAction::SearchDeleteWord)),
+            "searchdeletetostart" => {
+                Some(Action::Search(SearchAction::SearchDeleteToStart))
+            }
+            "searchdeleteforward" => {
+                Some(Action::Search(SearchAction::SearchDeleteForward))
+            }
+            "searchmoveleft" => Some(Action::Search(SearchAction::SearchMoveLeft)),
+            "searchmoveright" => Some(Action::Search(SearchAction::SearchMoveRight)),
+            "searchmovewordleft" => {
+                Some(Action::Search(SearchAction::SearchMoveWordLeft))
+            }
+            "searchmovewordright" => {
+                Some(Action::Search(SearchAction::SearchMoveWordRight))
+            }
+            "searchmovetostart" => Some(Action::Search(SearchAction::SearchMoveToStart)),
+            "searchmovetoend" => Some(Action::Search(SearchAction::SearchMoveToEnd)),
             "searchhistorynext" => Some(Action::Search(SearchAction::SearchHistoryNext)),
             "searchhistoryprevious" => {
                 Some(Action::Search(SearchAction::SearchHistoryPrevious))
@@ -671,18 +703,26 @@ pub fn default_key_bindings(config: &rio_backend::config::Config) -> Vec<KeyBind
         Key::Named(End),      ModifiersState::SHIFT, ~BindingMode::ALT_SCREEN; Action::ScrollToBottom;
         Key::Named(PageUp),   ModifiersState::SHIFT, ~BindingMode::ALT_SCREEN; Action::ScrollPageUp;
         Key::Named(PageDown), ModifiersState::SHIFT, ~BindingMode::ALT_SCREEN; Action::ScrollPageDown;
-        Key::Named(Home),  +BindingMode::APP_CURSOR, ~BindingMode::VI;
+        // Not while searching: those keys edit the search field instead.
+        Key::Named(Home),  +BindingMode::APP_CURSOR, ~BindingMode::VI, ~BindingMode::SEARCH;
             Action::Esc("\x1bOH".into());
-        Key::Named(End),   +BindingMode::APP_CURSOR, ~BindingMode::VI;
+        Key::Named(End),   +BindingMode::APP_CURSOR, ~BindingMode::VI, ~BindingMode::SEARCH;
             Action::Esc("\x1bOF".into());
-        Key::Named(ArrowUp),    +BindingMode::APP_CURSOR, ~BindingMode::VI;
+        Key::Named(ArrowUp),    +BindingMode::APP_CURSOR, ~BindingMode::VI, ~BindingMode::SEARCH;
             Action::Esc("\x1bOA".into());
-        Key::Named(ArrowDown),  +BindingMode::APP_CURSOR, ~BindingMode::VI;
+        Key::Named(ArrowDown),  +BindingMode::APP_CURSOR, ~BindingMode::VI, ~BindingMode::SEARCH;
             Action::Esc("\x1bOB".into());
-        Key::Named(ArrowRight), +BindingMode::APP_CURSOR, ~BindingMode::VI;
+        Key::Named(ArrowRight), +BindingMode::APP_CURSOR, ~BindingMode::VI, ~BindingMode::SEARCH;
             Action::Esc("\x1bOC".into());
-        Key::Named(ArrowLeft),  +BindingMode::APP_CURSOR, ~BindingMode::VI;
+        Key::Named(ArrowLeft),  +BindingMode::APP_CURSOR, ~BindingMode::VI, ~BindingMode::SEARCH;
             Action::Esc("\x1bOD".into());
+
+        // Search field caret
+        Key::Named(ArrowLeft),  +BindingMode::SEARCH; SearchAction::SearchMoveLeft;
+        Key::Named(ArrowRight), +BindingMode::SEARCH; SearchAction::SearchMoveRight;
+        Key::Named(Home),       +BindingMode::SEARCH; SearchAction::SearchMoveToStart;
+        Key::Named(End),        +BindingMode::SEARCH; SearchAction::SearchMoveToEnd;
+        Key::Named(Delete),     +BindingMode::SEARCH; SearchAction::SearchDeleteForward;
 
         // VI Mode
         Key::Named(Space), ModifiersState::ALT | ModifiersState::SHIFT; Action::ToggleViMode;
@@ -1179,6 +1219,13 @@ pub fn platform_key_bindings(
         "n", ModifiersState::CONTROL,  +BindingMode::SEARCH; SearchAction::SearchHistoryNext;
         Key::Named(ArrowUp), +BindingMode::SEARCH; SearchAction::SearchHistoryPrevious;
         Key::Named(ArrowDown), +BindingMode::SEARCH; SearchAction::SearchHistoryNext;
+        // Search field editing, as in macOS text fields.
+        Key::Named(ArrowLeft),  ModifiersState::ALT,   +BindingMode::SEARCH; SearchAction::SearchMoveWordLeft;
+        Key::Named(ArrowRight), ModifiersState::ALT,   +BindingMode::SEARCH; SearchAction::SearchMoveWordRight;
+        Key::Named(ArrowLeft),  ModifiersState::SUPER, +BindingMode::SEARCH; SearchAction::SearchMoveToStart;
+        Key::Named(ArrowRight), ModifiersState::SUPER, +BindingMode::SEARCH; SearchAction::SearchMoveToEnd;
+        Key::Named(Backspace),  ModifiersState::ALT,   +BindingMode::SEARCH; SearchAction::SearchDeleteWord;
+        Key::Named(Backspace),  ModifiersState::SUPER, +BindingMode::SEARCH; SearchAction::SearchDeleteToStart;
     );
 
     if use_navigation_key_bindings {
@@ -1205,9 +1252,9 @@ pub fn platform_key_bindings(
     if config_keyboard.disable_ctlseqs_alt {
         key_bindings.extend(bindings!(
             KeyBinding;
-            Key::Named(ArrowLeft), ModifiersState::ALT,  ~BindingMode::VI;
+            Key::Named(ArrowLeft), ModifiersState::ALT,  ~BindingMode::VI, ~BindingMode::SEARCH;
                 Action::Esc("\x1bb".into());
-            Key::Named(ArrowRight), ModifiersState::ALT,  ~BindingMode::VI;
+            Key::Named(ArrowRight), ModifiersState::ALT,  ~BindingMode::VI, ~BindingMode::SEARCH;
                 Action::Esc("\x1bf".into());
         ));
     }

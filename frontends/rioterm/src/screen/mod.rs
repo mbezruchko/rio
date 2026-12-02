@@ -30,6 +30,7 @@ use crate::renderer::island::{self, TabStripLayout, ISLAND_HEIGHT};
 use crate::renderer::{utils::padding_top_from_config, Renderer};
 use crate::screen::hint::HintMatches;
 use crate::selection::{Selection, SelectionType};
+use crate::text_edit::{self, Reach};
 use core::fmt::Debug;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use rio_backend::clipboard::Clipboard;
@@ -1278,8 +1279,31 @@ impl Screen<'_> {
                         self.mark_dirty();
                     }
                     Act::Search(SearchAction::SearchDeleteWord) => {
-                        self.search_pop_word();
-                        self.mark_dirty();
+                        self.search_erase(Reach::Word, false);
+                    }
+                    Act::Search(SearchAction::SearchDeleteToStart) => {
+                        self.search_erase(Reach::Line, false);
+                    }
+                    Act::Search(SearchAction::SearchDeleteForward) => {
+                        self.search_erase(Reach::Char, true);
+                    }
+                    Act::Search(SearchAction::SearchMoveLeft) => {
+                        self.search_move_caret(Reach::Char, false);
+                    }
+                    Act::Search(SearchAction::SearchMoveRight) => {
+                        self.search_move_caret(Reach::Char, true);
+                    }
+                    Act::Search(SearchAction::SearchMoveWordLeft) => {
+                        self.search_move_caret(Reach::Word, false);
+                    }
+                    Act::Search(SearchAction::SearchMoveWordRight) => {
+                        self.search_move_caret(Reach::Word, true);
+                    }
+                    Act::Search(SearchAction::SearchMoveToStart) => {
+                        self.search_move_caret(Reach::Line, false);
+                    }
+                    Act::Search(SearchAction::SearchMoveToEnd) => {
+                        self.search_move_caret(Reach::Line, true);
                     }
                     Act::Search(SearchAction::SearchHistoryPrevious) => {
                         self.search_history_previous();
@@ -2169,13 +2193,61 @@ impl Screen<'_> {
         self.renderer.trail_cursor.snap();
     }
 
-    #[inline]
-    fn search_pop_word(&mut self) {
-        if let Some(regex) = self.search_state.regex_mut() {
-            *regex = regex.trim_end().to_owned();
-            regex.truncate(regex.rfind(' ').map_or(0, |i| i + 1));
-            self.update_search();
+    /// The active regex, ready to edit: a history entry being previewed
+    /// becomes the current input first, so history itself never changes.
+    fn search_regex_for_edit(&mut self) -> Option<&mut String> {
+        match self.search_state.history_index {
+            Some(0) => (),
+            Some(index) => {
+                self.search_state.history[0] = self.search_state.history[index].clone();
+                self.search_state.history_index = Some(0);
+            }
+            None => return None,
         }
+        self.search_state.history.get_mut(0)
+    }
+
+    /// Store `caret` (a char index) for the active regex.
+    fn set_search_caret(&mut self, caret: usize) {
+        let len = self
+            .search_state
+            .regex()
+            .map_or(0, |regex| regex.chars().count());
+        self.search_state.caret_from_end = len.saturating_sub(caret);
+    }
+
+    /// Move the search caret; the regex and matches stay as they are.
+    fn search_move_caret(&mut self, reach: Reach, forward: bool) {
+        let Some(regex) = self.search_state.regex() else {
+            return;
+        };
+        let caret = text_edit::target(regex, self.search_state.caret(), reach, forward);
+        self.set_search_caret(caret);
+        self.mark_dirty();
+    }
+
+    /// Erase from the search caret backward or forward, then search again.
+    fn search_erase(&mut self, reach: Reach, forward: bool) {
+        let caret = self.search_state.caret();
+        let Some(regex) = self.search_regex_for_edit() else {
+            return;
+        };
+        let before = regex.len();
+        let caret = text_edit::erase(regex, caret, reach, forward);
+        let changed = regex.len() != before;
+        self.set_search_caret(caret);
+        if changed {
+            self.search_text_changed();
+        }
+        self.mark_dirty();
+    }
+
+    /// Clear the selection so it doesn't hide matches, and search again.
+    fn search_text_changed(&mut self) {
+        if !self.get_mode().contains(Mode::VI) {
+            self.context_manager.current_mut().set_selection(None);
+        }
+        self.update_search();
     }
 
     /// Go to the previous regex in the search history.
@@ -2188,6 +2260,7 @@ impl Screen<'_> {
         };
 
         *index += 1;
+        self.search_state.caret_from_end = 0;
         self.update_search();
     }
 
@@ -2200,6 +2273,7 @@ impl Screen<'_> {
         };
 
         *index -= 1;
+        self.search_state.caret_from_end = 0;
         self.update_search();
     }
 
@@ -3624,6 +3698,7 @@ impl Screen<'_> {
         }
 
         self.search_state.history_index = Some(0);
+        self.search_state.caret_from_end = 0;
         self.search_state.direction = direction;
         self.search_state.focused_match = None;
 
@@ -3707,36 +3782,24 @@ impl Screen<'_> {
 
     #[inline]
     fn search_input(&mut self, c: char) {
-        match self.search_state.history_index {
-            Some(0) => (),
-            // When currently in history, replace active regex with history on change.
-            Some(index) => {
-                self.search_state.history[0] = self.search_state.history[index].clone();
-                self.search_state.history_index = Some(0);
-            }
-            None => return,
-        }
-        let regex = &mut self.search_state.history[0];
-
         match c {
             // Handle backspace/ctrl+h.
-            '\x08' | '\x7f' => {
-                let _ = regex.pop();
+            '\x08' | '\x7f' => self.search_erase(Reach::Char, false),
+            // Add ascii and unicode text at the caret.
+            ' '..='~' | '\u{a0}'..='\u{10ffff}' => {
+                let caret = self.search_state.caret();
+                // When currently in history, the history entry becomes the input.
+                let Some(regex) = self.search_regex_for_edit() else {
+                    return;
+                };
+                let caret = text_edit::insert(regex, caret, c);
+                self.set_search_caret(caret);
+                self.search_text_changed();
+                self.mark_dirty();
             }
-            // Add ascii and unicode text.
-            ' '..='~' | '\u{a0}'..='\u{10ffff}' => regex.push(c),
             // Ignore non-printable characters.
-            _ => return,
+            _ => (),
         }
-
-        let mode = self.get_mode();
-        if !mode.contains(Mode::VI) {
-            // Clear selection so we do not obstruct any matches.
-            self.context_manager.current_mut().set_selection(None);
-        }
-
-        self.update_search();
-        self.mark_dirty();
     }
 
     fn update_search(&mut self) {
@@ -4283,8 +4346,13 @@ impl Screen<'_> {
         let is_search_active = self.search_active();
         if is_search_active {
             if let Some(history_index) = self.search_state.history_index {
+                let caret = self.search_state.caret();
                 self.renderer.set_active_search(
-                    self.search_state.history.get(history_index).cloned(),
+                    self.search_state
+                        .history
+                        .get(history_index)
+                        .cloned()
+                        .map(|regex| (regex, caret)),
                 );
             }
         } else {

@@ -513,6 +513,12 @@ pub struct SearchState {
     /// in history which is currently being previewed.
     pub history: VecDeque<String>,
 
+    /// Caret in the active regex, in chars counted back from its end.
+    ///
+    /// Counting from the end keeps the caret after the last char (`0`)
+    /// when the regex is swapped for a history entry of another length.
+    pub caret_from_end: usize,
+
     /// Compiled search automatons.
     pub dfas: Option<RegexSearch>,
 }
@@ -553,6 +559,12 @@ impl SearchState {
         self.history_index
             .and_then(move |index| self.history.get_mut(index))
     }
+
+    /// Caret in the active regex as a char index from its start.
+    pub fn caret(&self) -> usize {
+        let len = self.regex().map_or(0, |regex| regex.chars().count());
+        len.saturating_sub(self.caret_from_end)
+    }
 }
 
 impl Default for SearchState {
@@ -563,6 +575,7 @@ impl Default for SearchState {
             focused_match: Default::default(),
             history_index: Default::default(),
             history: Default::default(),
+            caret_from_end: 0,
             origin: Default::default(),
             dfas: Default::default(),
         }
