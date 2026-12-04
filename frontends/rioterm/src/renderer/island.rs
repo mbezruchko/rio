@@ -777,6 +777,9 @@ pub struct Island {
     rename_original: String,
     /// Caret blink timer
     rename_caret_time: Instant,
+    /// The whole rename input is selected (a double-click on the tab opened
+    /// it): typing replaces it, Backspace clears it, ←/→ drop the selection.
+    rename_selected: bool,
     /// In-progress tab drag (reorder by dragging)
     drag: Option<TabDrag>,
     /// Per-tab x-offset springs: displaced tabs sliding into their slot
@@ -831,6 +834,7 @@ impl Island {
             rename_input: String::new(),
             rename_original: String::new(),
             rename_caret_time: Instant::now(),
+            rename_selected: false,
             drag: None,
             slide_springs: FxHashMap::default(),
             resize_springs: FxHashMap::default(),
@@ -2050,7 +2054,25 @@ impl Island {
                 .unwrap_or_else(|| current_title.to_string());
             self.rename_original = self.rename_input.clone();
             self.rename_caret_time = Instant::now();
+            self.rename_selected = false;
         }
+    }
+
+    /// Open the picker on `tab_index` to rename it, with the title selected
+    /// so that typing replaces it (a double-click on the tab, as in Finder).
+    /// A picker open on another tab is closed first, keeping its rename.
+    pub fn open_rename(
+        &mut self,
+        tab_index: usize,
+        current_title: &str,
+        context_manager: &mut ContextManager<EventProxy>,
+    ) {
+        if self.color_picker_tab != Some(tab_index) {
+            self.close_color_picker(context_manager);
+            self.toggle_color_picker(tab_index, current_title, context_manager);
+        }
+        self.rename_selected = !self.rename_input.is_empty();
+        self.rename_caret_time = Instant::now();
     }
 
     /// Close the color picker, applying any pending rename
@@ -2113,7 +2135,23 @@ impl Island {
                 self.color_picker_tab = None;
             }
             Key::Named(NamedKey::Backspace) => {
-                self.rename_input.pop();
+                if self.rename_selected {
+                    self.rename_input.clear();
+                    self.rename_selected = false;
+                } else {
+                    self.rename_input.pop();
+                }
+                self.rename_caret_time = Instant::now();
+            }
+            Key::Named(
+                NamedKey::ArrowLeft
+                | NamedKey::ArrowRight
+                | NamedKey::Home
+                | NamedKey::End,
+            ) => {
+                // The caret only lives at the end: these just drop the
+                // selection, to edit the title instead of replacing it.
+                self.rename_selected = false;
                 self.rename_caret_time = Instant::now();
             }
             _ => {
@@ -2132,6 +2170,10 @@ impl Island {
     pub fn append_rename_text(&mut self, text: &str) -> bool {
         if self.color_picker_tab.is_none() || !crate::renderer::is_printable_text(text) {
             return false;
+        }
+        if self.rename_selected {
+            self.rename_input.clear();
+            self.rename_selected = false;
         }
         self.rename_input.push_str(text);
         self.rename_caret_time = Instant::now();
@@ -2389,6 +2431,26 @@ impl Island {
             chars[start..].iter().collect()
         };
 
+        // Selected title (opened by a double-click): highlight behind the text.
+        let selected = self.rename_selected && !self.rename_input.is_empty();
+        if selected {
+            let selection_width = sugarloaf
+                .text_mut()
+                .measure(&display_text, &rename_opts)
+                .min(max_text_width);
+            sugarloaf.rounded_rect(
+                None,
+                text_x - 1.0,
+                input_y + 3.0,
+                selection_width + 2.0,
+                PICKER_INPUT_HEIGHT - 6.0,
+                [0.20, 0.38, 0.68, 1.0],
+                0.0,
+                2.0,
+                10,
+            );
+        }
+
         let rendered_width =
             sugarloaf
                 .text_mut()
@@ -2399,9 +2461,9 @@ impl Island {
             rendered_width
         };
 
-        // Blinking caret
+        // Blinking caret, hidden while the title is selected (as in macOS fields).
         let elapsed = self.rename_caret_time.elapsed().as_millis();
-        let show_caret = (elapsed / 500).is_multiple_of(2);
+        let show_caret = !selected && (elapsed / 500).is_multiple_of(2);
         if show_caret {
             let caret_x = text_x + rendered_width;
             if caret_x <= input_x + input_width {
@@ -3013,6 +3075,25 @@ mod tests {
         assert_eq!(Island::remap_index(1, 3, 0), 2);
         assert_eq!(Island::remap_index(2, 3, 0), 3);
         assert_eq!(Island::remap_index(4, 3, 0), 4);
+    }
+
+    #[test]
+    fn typing_replaces_a_selected_rename_and_appends_otherwise() {
+        let mut island = test_island();
+        island.color_picker_tab = Some(0);
+
+        // Opened by a double-click: the whole title is selected.
+        island.rename_input = "zsh".to_string();
+        island.rename_selected = true;
+        assert!(island.append_rename_text("w"));
+        assert!(island.append_rename_text("eb"));
+        assert_eq!(island.rename_input, "web");
+        assert!(!island.rename_selected);
+
+        // Opened from the color picker: nothing selected, typing appends.
+        island.rename_input = "zsh".to_string();
+        assert!(island.append_rename_text("!"));
+        assert_eq!(island.rename_input, "zsh!");
     }
 
     #[test]

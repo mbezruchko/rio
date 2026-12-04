@@ -3528,6 +3528,24 @@ impl Screen<'_> {
             return true;
         }
 
+        // Double-click on a tab → rename it. The first click made it the
+        // current tab, so a second click landing on another tab is a plain
+        // switch, not a double-click on one tab.
+        if matches!(self.mouse.click_state, ClickState::DoubleClick)
+            && clicked_tab == self.context_manager.current_index()
+        {
+            let current_title = self.context_manager.displayed_title_for_tab(clicked_tab);
+            if let Some(ref mut island) = self.renderer.island {
+                island.open_rename(
+                    clicked_tab,
+                    &current_title,
+                    &mut self.context_manager,
+                );
+                self.mark_dirty();
+            }
+            return true;
+        }
+
         if clicked_tab != self.context_manager.current_index() {
             self.stop_hint_mode_if_active();
             self.cancel_search(clipboard);
