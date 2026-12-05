@@ -57,15 +57,24 @@ pub struct Route<'a> {
     /// answers with an event loop exit so `exiting` drops every route
     /// (hanging up each PTY child) before the process exits.
     pub quit_requested: bool,
-    /// iTerm2-style window number for `SelectWindow` (`⌥⌘N`); terminal
-    /// windows only, stable for the window's lifetime.
+    /// Window number for `SelectWindow` (`⌥⌘N`); terminal windows only.
+    /// Open windows are always numbered 1..n: closing one renumbers
+    /// the windows after it (see `Router::remove_route`).
     pub window_number: Option<usize>,
 }
 
-/// Lowest window number not in `used`: a closed window's number is
-/// reused, open windows keep theirs.
+/// Lowest window number not in `used`. With the numbers kept gapless
+/// by `Router::remove_route` this is the window count plus one.
 fn lowest_free_window_number(used: impl Iterator<Item = usize> + Clone) -> usize {
     (1..).find(|n| !used.clone().any(|u| u == *n)).unwrap_or(1)
+}
+
+/// Gapless numbers for windows numbered `windows`: their order is
+/// kept and they are counted from 1, so after closing window 1 of
+/// two the other window becomes 1. Returns `(new_number, key)`.
+fn compact_window_numbers<K>(mut windows: Vec<(usize, K)>) -> Vec<(usize, K)> {
+    windows.sort_by_key(|(number, _)| *number);
+    (1..).zip(windows.into_iter().map(|(_, key)| key)).collect()
 }
 
 impl Route<'_> {
@@ -829,6 +838,32 @@ impl Router<'_> {
         id
     }
 
+    /// Drop a closed window's route and renumber the remaining terminal
+    /// windows 1..n, so each `⌥⌘N` label matches the open windows.
+    pub fn remove_route(&mut self, id: &WindowId) {
+        if self.routes.remove(id).is_none() {
+            return;
+        }
+        let numbered: Vec<(usize, WindowId)> = self
+            .routes
+            .iter()
+            .filter_map(|(id, route)| route.window_number.map(|number| (number, *id)))
+            .collect();
+        for (number, id) in compact_window_numbers(numbered) {
+            let Some(route) = self.routes.get_mut(&id) else {
+                continue;
+            };
+            if route.window_number == Some(number) {
+                continue;
+            }
+            route.window_number = Some(number);
+            if let Some(island) = route.window.screen.renderer.island.as_mut() {
+                island.window_number = Some(number);
+            }
+            route.request_overlay_redraw();
+        }
+    }
+
     /// Every terminal window as one arrangement, top-left window first.
     /// The quake dropdown is not part of it.
     pub fn arrangement(&self) -> crate::arrangement::Arrangement {
@@ -1397,7 +1432,19 @@ mod grid_size_tests {
 
 #[cfg(test)]
 mod window_number_tests {
-    use super::lowest_free_window_number;
+    use super::{compact_window_numbers, lowest_free_window_number};
+
+    #[test]
+    fn closing_a_window_renumbers_the_rest_in_order() {
+        // Window 1 of two closed: the other window becomes 1.
+        assert_eq!(compact_window_numbers(vec![(2, "b")]), vec![(1, "b")]);
+        // Window 2 of three closed: 1 stays, 3 becomes 2.
+        assert_eq!(
+            compact_window_numbers(vec![(3, "c"), (1, "a")]),
+            vec![(1, "a"), (2, "c")]
+        );
+        assert_eq!(compact_window_numbers(Vec::<(usize, ())>::new()), vec![]);
+    }
 
     #[test]
     fn numbers_fill_the_lowest_gap() {

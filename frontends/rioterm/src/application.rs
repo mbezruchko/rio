@@ -727,7 +727,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                             &mut route.window.screen.sugarloaf,
                         )
                     {
-                        self.router.routes.remove(&window_id);
+                        self.router.remove_route(&window_id);
 
                         // Unschedule pending events.
                         self.scheduler.unschedule_window(route_id);
@@ -1095,7 +1095,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
             }
             #[cfg(target_os = "macos")]
             RioEventType::Rio(RioEvent::CloseWindow) => {
-                self.router.routes.remove(&window_id);
+                self.router.remove_route(&window_id);
                 if self.router.routes.is_empty() && !self.config.confirm_before_quit {
                     event_loop.exit();
                 }
@@ -1280,7 +1280,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                 // Either way, by the time we see `CloseRequested`
                 // the user has already confirmed — just close.
                 if cfg!(any(target_os = "macos", target_os = "windows")) {
-                    self.router.routes.remove(&window_id);
+                    self.router.remove_route(&window_id);
                     if self.router.routes.is_empty() {
                         event_loop.exit();
                     }
@@ -1291,7 +1291,7 @@ impl ApplicationHandler<EventPayload> for Application<'_> {
                     route.confirm_quit();
                     return;
                 } else {
-                    self.router.routes.remove(&window_id);
+                    self.router.remove_route(&window_id);
                 }
 
                 if self.router.routes.is_empty() {
